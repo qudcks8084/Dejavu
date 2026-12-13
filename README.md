@@ -18,7 +18,7 @@ Dejavu/
 └── scripts/
 ```
 
-SQLite는 FastAPI 프로세스에서 열고, 실제 DB와 ZIP은 Compose의 `cache-data` 볼륨에 저장합니다.
+SQLite는 FastAPI 프로세스에서 열고, 실제 DB와 ZIP은 Compose의 `cache-data` 볼륨에 저장합니다. 한 로컬 볼륨에 API 프로세스 하나를 실행합니다. 기존 DB는 첫 시작 시 WAL 모드로 전환합니다.
 
 ## 실행
 
@@ -35,6 +35,8 @@ curl -fsS http://127.0.0.1:18080/health
 
 컴포넌트 이름, 실제 IP, 토큰, Perforce 경로, 원본 파일은 사내에서 설정합니다. 샘플 포트는 Jenkins와 겹치지 않도록 18080으로 정했습니다. 같은 Docker 볼륨을 유지하면 서비스 재시작 후에도 번들과 DB가 남습니다.
 
+ZIP 누락이나 크기 불일치가 감지되면 사용 등록은 `404`를 반환합니다. 기존 ZIP을 같은 키에 재업로드하면 원래 SHA-256과 일치할 때 복구됩니다. 서비스 시작 시와 매시간 참조가 끊긴 ZIP을 자동 정리합니다. 기존 ZIP이 있는데 DB가 없으면 볼륨을 확인하고 백업에서 복구한 뒤 다시 시작합니다.
+
 ## 샘플 검증
 
 ```sh
@@ -43,9 +45,17 @@ set -a
 . ./.env
 set +a
 python3 scripts/smoke.py http://127.0.0.1:18080
+python3 scripts/smoke.py http://127.0.0.1:18080 --downloads 10
+python3 scripts/smoke.py http://127.0.0.1:18080 --downloads 100
 ```
 
-샘플은 합성 데이터로 약 20MB ZIP을 만들고, 캐시 미스, 동시 발행, 동일 키 덮어쓰기 거절, 3개 동시 다운로드 및 SHA-256 일치, 사용 해제를 확인합니다. 소량의 테스트 메타데이터와 샘플 번들은 일반 보존 정책을 따릅니다.
+샘플은 합성 데이터로 약 20MB ZIP을 만들고 캐시 미스, 동시 발행, 동일 키 덮어쓰기 거절, 임대 갱신·충돌·해제를 확인합니다. `--downloads`는 한 클라이언트에서 같은 배포로 시작할 병렬 다운로드 수입니다(기본 3). 각 응답을 스트리밍하면서 SHA-256을 검증하고 가장 오래 걸린 시간을 출력합니다. 샘플 번들은 일반 보존 정책을 따릅니다.
+
+이미지 빌드 후 다음 명령으로 임시 DB와 ZIP을 사용하는 복구·임대·동시성 회귀 테스트를 실행합니다.
+
+```sh
+docker run --rm --network none -v "$PWD/tests:/app/tests:ro" fixture-cache:local python -m unittest discover -s tests -v
+```
 
 ## 사내 반입
 
