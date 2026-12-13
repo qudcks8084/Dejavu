@@ -6,7 +6,7 @@ import sqlite3
 import tempfile
 import time
 import zipfile
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
 from pathlib import Path
 from re import fullmatch
@@ -20,8 +20,11 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
+from database import store
+
 DATA = Path(os.environ.get("CACHE_DATA_DIR", "data"))
 BLOBS = DATA / "blobs"
+DATABASE = DATA / "cache.sqlite3"
 LEASE_SECONDS = int(os.environ.get("LEASE_SECONDS", "3600"))
 RETENTION_SECONDS = int(os.environ.get("RETENTION_DAYS", "30")) * 86400
 MAX_BYTES = int(os.environ.get("MAX_BUNDLE_BYTES", str(50 * 1024**2)))
@@ -29,22 +32,6 @@ CHUNK = 256 * 1024
 HASH_PATTERN = r"^[0-9a-f]{64}$"
 COMPONENT_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$"
 bearer = HTTPBearer(auto_error=False)
-
-
-@contextmanager
-def transaction(write=False):
-    connection = sqlite3.connect(DATA / "cache.sqlite3", timeout=5)
-    connection.row_factory = sqlite3.Row
-    try:
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-        yield connection
-        connection.commit()
-    except BaseException:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
 
 
 def require_token(setting):
@@ -63,15 +50,7 @@ publisher = Depends(require_token("CACHE_PUBLISH_TOKEN"))
 
 def prune():
     now = time.time()
-    with transaction(write=True) as db:
-        db.execute("DELETE FROM leases WHERE expires <= ?", (now,))
-        obsolete = db.execute(
-            """DELETE FROM bundles
-               WHERE last_used < ? AND NOT EXISTS (
-                   SELECT 1 FROM leases WHERE leases.bundle_id = bundles.id
-               ) RETURNING blob""",
-            (now - RETENTION_SECONDS,),
-        ).fetchall()
+    obsolete = store.remove_expired_bundles(DATABASE, now, now - RETENTION_SECONDS)
     # Unique blob names prevent a later publish from reusing a path being removed.
     for row in obsolete:
         (BLOBS / row["blob"]).unlink(missing_ok=True)
@@ -95,17 +74,7 @@ async def lifespan(_app):
     if min(LEASE_SECONDS, RETENTION_SECONDS, MAX_BYTES) <= 0:
         raise RuntimeError("Lease, retention, and size limits must be positive")
     BLOBS.mkdir(parents=True, exist_ok=True)
-    with transaction(write=True) as db:
-        db.execute("""CREATE TABLE IF NOT EXISTS bundles (
-            id INTEGER PRIMARY KEY, component TEXT NOT NULL, input_hash TEXT NOT NULL,
-            blob TEXT NOT NULL, checksum TEXT NOT NULL, size INTEGER NOT NULL,
-            last_used REAL NOT NULL, UNIQUE(component, input_hash)
-        )""")
-        db.execute("""CREATE TABLE IF NOT EXISTS leases (
-            deployment TEXT PRIMARY KEY, bundle_id INTEGER NOT NULL REFERENCES bundles(id),
-            expires REAL NOT NULL
-        )""")
-        db.execute("CREATE INDEX IF NOT EXISTS leases_bundle ON leases(bundle_id)")
+    store.initialize(DATABASE)
     task = asyncio.create_task(periodic_cleanup())
     try:
         yield
@@ -136,48 +105,34 @@ def metadata(bundle, deployment):
 
 @app.get("/health")
 def health():
-    with transaction() as db:
-        db.execute("SELECT id FROM bundles LIMIT 1")
+    store.check_health(DATABASE)
     return {"status": "ok"}
 
 
 @app.post("/v1/deployments/{deployment}/fixture", dependencies=[client])
 def acquire(deployment: UUID, key: BundleKey):
     now = time.time()
-    with transaction(write=True) as db:
-        bundle = db.execute(
-            "SELECT * FROM bundles WHERE component = ? AND input_hash = ?",
-            (key.component, key.input_hash),
-        ).fetchone()
-        lease = db.execute("SELECT * FROM leases WHERE deployment = ?", (str(deployment),)).fetchone()
+    with store.transaction(DATABASE, write=True) as db:
+        bundle = store.find_bundle(db, key.component, key.input_hash)
+        lease = store.find_lease(db, deployment)
         if lease and (bundle is None or lease["bundle_id"] != bundle["id"]):
             raise HTTPException(409, "Deployment already references a different fixture")
         if bundle is None:
             raise HTTPException(404, "Cache miss")
-        db.execute(
-            """INSERT INTO leases VALUES (?, ?, ?)
-               ON CONFLICT(deployment) DO UPDATE SET expires = excluded.expires""",
-            (str(deployment), bundle["id"], now + LEASE_SECONDS),
-        )
-        db.execute("UPDATE bundles SET last_used = ? WHERE id = ?", (now, bundle["id"]))
+        store.register_lease(db, deployment, bundle["id"], now, now + LEASE_SECONDS)
         return metadata(bundle, deployment)
 
 
 @app.delete("/v1/deployments/{deployment}/fixture", status_code=204, dependencies=[client])
 def release(deployment: UUID):
-    with transaction(write=True) as db:
-        db.execute("DELETE FROM leases WHERE deployment = ?", (str(deployment),))
+    store.release_lease(DATABASE, deployment)
     return Response(status_code=204)
 
 
 @app.get("/v1/deployments/{deployment}/fixture.zip", dependencies=[client])
 def download(deployment: UUID):
-    with transaction() as db:
-        bundle = db.execute(
-            """SELECT bundles.* FROM bundles JOIN leases ON leases.bundle_id = bundles.id
-               WHERE leases.deployment = ? AND leases.expires > ?""",
-            (str(deployment), time.time()),
-        ).fetchone()
+    with store.transaction(DATABASE) as db:
+        bundle = store.find_leased_bundle(db, deployment, time.time())
         if bundle is None:
             raise HTTPException(404, "Active fixture lease not found")
         # Open inside the transaction so cleanup cannot remove the path before we open it.
@@ -206,22 +161,15 @@ def download(deployment: UUID):
 def publish(temp, component, input_hash, checksum, size):
     if not zipfile.is_zipfile(temp):
         raise HTTPException(422, "Expected a ZIP bundle")
-    with transaction(write=True) as db:
-        existing = db.execute(
-            "SELECT checksum FROM bundles WHERE component = ? AND input_hash = ?",
-            (component, input_hash),
-        ).fetchone()
+    with store.transaction(DATABASE, write=True) as db:
+        existing = store.find_bundle(db, component, input_hash)
         if existing:
             if existing["checksum"] != checksum:
                 raise HTTPException(409, "Fixture key already has different bytes")
             return {"status": "already_published", "bundle_sha256": checksum}
         blob = uuid4().hex + ".zip"
         os.replace(temp, BLOBS / blob)
-        db.execute(
-            """INSERT INTO bundles (component, input_hash, blob, checksum, size, last_used)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (component, input_hash, blob, checksum, size, time.time()),
-        )
+        store.insert_bundle(db, component, input_hash, blob, checksum, size, time.time())
     return {"status": "published", "bundle_sha256": checksum}
 
 

@@ -2,9 +2,27 @@
 
 Perforce 기반 CI에서 테스트용 ZIP 번들을 입력 해시로 조회하고 재사용하는 FastAPI 스켈레톤입니다. SQLite는 번들과 배포의 참조를 저장하고, ZIP은 같은 VM의 Docker 볼륨에 보관합니다.
 
+## 디렉터리 구조
+
+```text
+Dejavu/
+├── compose.yaml          # 루트에서 서비스, 포트, 영속 볼륨 관리
+├── backend/
+│   ├── main.py           # FastAPI와 ZIP 업로드·다운로드
+│   ├── Dockerfile
+│   └── requirements.txt
+├── database/
+│   ├── schema.sql        # SQLite 테이블과 인덱스 초기화
+│   └── store.py          # SQLite 연결, 트랜잭션, 조회·갱신
+├── docs/
+└── scripts/
+```
+
+SQLite는 FastAPI 프로세스에서 열고, 실제 DB와 ZIP은 Compose의 `cache-data` 볼륨에 저장합니다.
+
 ## 실행
 
-Docker Engine과 Compose가 있는 VM에서 다음을 실행합니다. `BIND_IP`를 VM의 인트라넷 IP로 설정하면 해당 인터페이스에서만 포트를 엽니다. 예제의 `0.0.0.0`은 모든 IPv4 인터페이스에 바인딩합니다.
+Docker Engine과 Compose가 있는 VM에서 프로젝트 루트로 이동한 뒤 실행합니다. `BIND_IP`를 VM의 인트라넷 IP로 설정하면 해당 인터페이스에서만 포트를 엽니다. 예제의 `0.0.0.0`은 모든 IPv4 인터페이스에 바인딩합니다.
 
 ```sh
 cp .env.example .env

@@ -3,6 +3,7 @@ services:
     image: fixture-cache:local
     build:
       context: .
+      dockerfile: backend/Dockerfile
       args:
         PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim}
     ports:
